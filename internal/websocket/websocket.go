@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -13,11 +14,10 @@ type Connection struct {
 }
 
 func Start(ctx context.Context) (*Connection, error) {
-	conn := &Connection{}
 	u := os.Getenv("NEURO_SDK_WS_URL")
 
 	if u == "" {
-		return nil, fmt.Errorf("NEURO_SDK_WS_URL is not set")
+		return nil, errors.New("NEURO_SDK_WS_URL is not set")
 	}
 
 	c, _, err := websocket.Dial(ctx, u, nil)
@@ -26,9 +26,15 @@ func Start(ctx context.Context) (*Connection, error) {
 		return nil, fmt.Errorf("error connecting to websocket: %w", err)
 	}
 
-	conn.conn = c
+	return &Connection{conn: c}, nil
+}
 
-	return conn, nil
+func (c *Connection) Read(ctx context.Context) ([]byte, error) {
+	_, data, err := c.conn.Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 func (c *Connection) Write(ctx context.Context, message []byte) error {

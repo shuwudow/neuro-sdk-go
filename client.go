@@ -2,23 +2,52 @@ package neuro
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/shuwudow/neuro-sdk-go/internal/messages"
 	"github.com/shuwudow/neuro-sdk-go/internal/websocket"
 )
 
 type Config struct {
-	Game string
+	Game     string
+	Handlers Handlers
 }
 
-// Client is a connection to the Neuro API.
+type SpeechReply string
+
+const (
+	ReplyNever  SpeechReply = "never"
+	ReplyMaybe  SpeechReply = "maybe"
+	ReplyAlways SpeechReply = "always"
+)
+
+// SpeechStartedOptions describes an in-game spoken dialogue line.
+type SpeechStartedOptions struct {
+	// If ID field's empty, a unique ID is generated automatically.
+	ID               string
+	Speaker          string
+	Text             string
+	ExpectedDuration time.Duration
+	Reply            SpeechReply
+	Responder        string
+}
+
 type Client struct {
-	conn websocket.Connection
+	conn *websocket.Connection
 	game string
+
+	loopCtx context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+
+	character atomic.Pointer[Character]
+	handlers  Handlers
 
 	closeOnce sync.Once
 	closeErr  error
@@ -35,21 +64,97 @@ func Dial(ctx context.Context, config Config) (*Client, error) {
 
 	conn, err := websocket.Start(ctx)
 	if err != nil {
-		// .
 		return nil, fmt.Errorf("neuro: dial: %w", err)
 	}
 
+	loopCtx, cancel := context.WithCancel(context.Background())
+
 	client := &Client{
-		conn: *conn,
-		game: config.Game,
+		conn:     conn,
+		game:     config.Game,
+		loopCtx:  loopCtx,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		handlers: config.Handlers,
 	}
 
 	if err := client.sendStartup(ctx); err != nil {
-		_ = conn.Close("Failed to send startup message")
+		cancel()
+		_ = client.conn.Close("failed to send startup message")
 		return nil, err
 	}
 
+	go client.readLoop()
+
 	return client, nil
+}
+
+// Done returns a channel that is closed when the client's background read loop exits.
+func (c *Client) Done() <-chan struct{} {
+	return c.done
+}
+
+// Close closes the underlying WebSocket connection and waits for the read loop to exit.
+// It is safe to call multiple times.
+func (c *Client) Close() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.conn.Close("client closed")
+		c.cancel()
+		<-c.done
+	})
+	return c.closeErr
+}
+
+func (c *Client) SendContext(ctx context.Context, message string, silent bool) error {
+	msg := messages.Context{
+		Message: message,
+		Silent:  silent,
+	}
+	if err := c.sendMessage(ctx, msg); err != nil {
+		return fmt.Errorf("neuro: send context: %w", err)
+	}
+	return nil
+}
+
+func (c *Client) SpeechStarted(ctx context.Context, opts SpeechStartedOptions) (string, error) {
+	if strings.TrimSpace(opts.Speaker) == "" {
+		return "", errors.New("neuro: speech started: speaker must not be empty")
+	}
+	switch opts.Reply {
+	case "", ReplyNever, ReplyMaybe, ReplyAlways:
+	default:
+		return "", fmt.Errorf("neuro: speech started: invalid reply %q", opts.Reply)
+	}
+
+	id := opts.ID
+	if id == "" {
+		id = rand.Text()
+	}
+
+	var expectedMs int
+	if opts.ExpectedDuration > 0 {
+		expectedMs = int(opts.ExpectedDuration.Milliseconds())
+	}
+
+	msg := messages.SpeechStarted{
+		ID:                 id,
+		Speaker:            opts.Speaker,
+		Text:               opts.Text,
+		ExpectedDurationMs: expectedMs,
+		Reply:              string(opts.Reply),
+		Responder:          opts.Responder,
+	}
+	if err := c.sendMessage(ctx, msg); err != nil {
+		return "", fmt.Errorf("neuro: speech started: %w", err)
+	}
+	return id, nil
+}
+
+func (c *Client) SpeechEnded(ctx context.Context, id string) error {
+	if err := c.sendMessage(ctx, messages.SpeechEnded{ID: id}); err != nil {
+		return fmt.Errorf("neuro: speech ended: %w", err)
+	}
+	return nil
 }
 
 func (c *Client) sendStartup(ctx context.Context) error {

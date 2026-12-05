@@ -7,7 +7,6 @@ import (
 	"fmt"
 )
 
-// CmdStartup is shared: sent by the client on connect and acknowledged by the server.
 const CmdStartup = "startup"
 
 var (
@@ -27,12 +26,12 @@ type incoming struct {
 	Data    json.RawMessage `json:"data,omitempty"`
 }
 
-// OutgoingMessage is implemented by all client-to-server protocol messages.
+// implemented by all client-to-server protocol messages.
 type OutgoingMessage interface {
 	command() string
 }
 
-// IncomingMessage is implemented by all decoded server-to-client messages.
+// implemented by all decoded server-to-client messages.
 type IncomingMessage interface {
 	incomingMessage()
 }
