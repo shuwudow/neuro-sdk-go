@@ -1,5 +1,7 @@
 package messages
 
+import "encoding/json"
+
 const (
 	CmdAction               = "action"
 	CmdSpeechFinished       = "speech_finished"
@@ -19,9 +21,9 @@ type StartupAck struct {
 func (StartupAck) incomingMessage() {}
 
 type Action struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Data string `json:"data"`
+	ID   string          `json:"id"`
+	Name string          `json:"name"`
+	Data json.RawMessage `json:"data,omitempty"`
 }
 
 func (Action) incomingMessage() {}
