@@ -1,6 +1,10 @@
 package neuro
 
-import "github.com/shuwudow/neuro-sdk-go/internal/messages"
+import (
+	"fmt"
+
+	"github.com/shuwudow/neuro-sdk-go/internal/messages"
+)
 
 type Character struct {
 	SessionID   string
@@ -64,9 +68,22 @@ func (c *Client) handleMessage(msg messages.IncomingMessage) {
 	case messages.SpeechFinished:
 		c.handleSpeechFinished(m)
 	case messages.ReregisterAll:
-		// Wired up in Step 3 once the action registry exists.
+		c.handleReregisterAll()
 	case messages.Action:
-		// Wired up in Step 3 once action handling exists.
+		// Wired up in Part 3.3 once action handling exists.
+	}
+}
+
+func (c *Client) handleReregisterAll() {
+	wireActions := c.snapshotWireActions()
+	if len(wireActions) == 0 {
+		return
+	}
+
+	if err := c.sendMessage(c.loopCtx, messages.ActionsRegister{Actions: wireActions}); err != nil {
+		if c.handlers.OnError != nil {
+			c.handlers.OnError(fmt.Errorf("neuro: reregister actions: %w", err))
+		}
 	}
 }
 

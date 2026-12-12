@@ -7,13 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/shuwudow/neuro-sdk-go/internal/messages"
 )
 
 const (
-	vedalFaultSuffix = " (This is probably not your fault, blame Vedal.)"
-	modFaultSuffix   = " (This is probably not your fault, blame the game integration.)"
+	vedalFaultSuffix        = " (This is probably not your fault, blame Vedal.)"
+	modFaultSuffix          = " (This is probably not your fault, blame the game integration.)"
+	recentlyUnregisteredTTL = 10 * time.Second
 )
 
 // Result is the validation outcome of an action sent back to Neuro via action/result.
@@ -72,32 +74,6 @@ func NewAction[P, S any](spec ActionSpec[P, S]) Action {
 	return &funcAction[P, S]{spec: spec}
 }
 
-// NewNoParamAction constructs an Action that takes no JSON parameters and carries no state.
-func NewNoParamAction(
-	name, description string,
-	validate func(ctx context.Context) Result,
-	execute func(ctx context.Context),
-) Action {
-	var validateFn func(context.Context, struct{}) (struct{}, Result)
-	if validate != nil {
-		validateFn = func(ctx context.Context, _ struct{}) (struct{}, Result) {
-			return struct{}{}, validate(ctx)
-		}
-	}
-	var executeFn func(context.Context, struct{})
-	if execute != nil {
-		executeFn = func(ctx context.Context, _ struct{}) {
-			execute(ctx)
-		}
-	}
-	return NewAction(ActionSpec[struct{}, struct{}]{
-		Name:        name,
-		Description: description,
-		Validate:    validateFn,
-		Execute:     executeFn,
-	})
-}
-
 func (a *funcAction[P, S]) Name() string           { return a.spec.Name }
 func (a *funcAction[P, S]) Description() string    { return a.spec.Description }
 func (a *funcAction[P, S]) Schema() map[string]any { return a.spec.Schema }
@@ -127,12 +103,6 @@ func (a *funcAction[P, S]) Execute(ctx context.Context, state any) {
 	a.spec.Execute(ctx, typed)
 }
 
-type ActionDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	Schema      map[string]any `json:"schema,omitempty"`
-}
-
 type ForcePriority string
 
 const (
@@ -151,19 +121,44 @@ type ForceOptions struct {
 	ActionNames      []string
 }
 
-func (c *Client) RegisterActions(ctx context.Context, actions []ActionDef) error {
+func (c *Client) RegisterActions(ctx context.Context, actions ...Action) error {
 	if len(actions) == 0 {
 		return nil
 	}
 
-	wireActions := make([]messages.ActionDef, len(actions))
-	for i, a := range actions {
-		wireActions[i] = messages.ActionDef{
-			Name:        a.Name,
-			Description: a.Description,
-			Schema:      a.Schema,
+	wireActions := make([]messages.ActionDef, 0, len(actions))
+	indexByName := make(map[string]int, len(actions))
+	for _, a := range actions {
+		if a == nil {
+			return errors.New("neuro: register actions: action must not be nil")
+		}
+		name := a.Name()
+		if strings.TrimSpace(name) == "" {
+			return errors.New("neuro: register actions: action name must not be empty")
+		}
+
+		def := messages.ActionDef{
+			Name:        name,
+			Description: a.Description(),
+			Schema:      a.Schema(),
+		}
+		if idx, exists := indexByName[name]; exists {
+			wireActions[idx] = def
+		} else {
+			indexByName[name] = len(wireActions)
+			wireActions = append(wireActions, def)
 		}
 	}
+
+	now := time.Now()
+	c.actionsMu.Lock()
+	c.pruneRecentlyUnregisteredLocked(now)
+	for _, a := range actions {
+		name := a.Name()
+		c.actions[name] = a
+		delete(c.recentlyUnregistered, name)
+	}
+	c.actionsMu.Unlock()
 
 	msg := messages.ActionsRegister{
 		Actions: wireActions,
@@ -175,10 +170,21 @@ func (c *Client) RegisterActions(ctx context.Context, actions []ActionDef) error
 	return nil
 }
 
-func (c *Client) UnregisterActions(ctx context.Context, actionNames []string) error {
+func (c *Client) UnregisterActions(ctx context.Context, actionNames ...string) error {
 	if len(actionNames) == 0 {
 		return nil
 	}
+
+	now := time.Now()
+	c.actionsMu.Lock()
+	c.pruneRecentlyUnregisteredLocked(now)
+	for _, name := range actionNames {
+		if _, exists := c.actions[name]; exists {
+			delete(c.actions, name)
+			c.recentlyUnregistered[name] = now
+		}
+	}
+	c.actionsMu.Unlock()
 
 	msg := messages.ActionsUnregister{
 		ActionNames: actionNames,
@@ -188,6 +194,64 @@ func (c *Client) UnregisterActions(ctx context.Context, actionNames []string) er
 	}
 
 	return nil
+}
+
+func (c *Client) lookupAction(name string) (action Action, recentlyUnregistered bool) {
+	c.actionsMu.RLock()
+	defer c.actionsMu.RUnlock()
+
+	if a, ok := c.actions[name]; ok {
+		return a, false
+	}
+	if ts, ok := c.recentlyUnregistered[name]; ok && time.Since(ts) < recentlyUnregisteredTTL {
+		return nil, true
+	}
+	return nil, false
+}
+
+func (c *Client) snapshotWireActions() []messages.ActionDef {
+	c.actionsMu.RLock()
+	defer c.actionsMu.RUnlock()
+
+	if len(c.actions) == 0 {
+		return nil
+	}
+
+	wireActions := make([]messages.ActionDef, 0, len(c.actions))
+	for _, a := range c.actions {
+		wireActions = append(wireActions, messages.ActionDef{
+			Name:        a.Name(),
+			Description: a.Description(),
+			Schema:      a.Schema(),
+		})
+	}
+	return wireActions
+}
+
+func (c *Client) takeRegisteredActionNames() []string {
+	c.actionsMu.Lock()
+	defer c.actionsMu.Unlock()
+
+	if len(c.actions) == 0 {
+		clear(c.recentlyUnregistered)
+		return nil
+	}
+
+	names := make([]string, 0, len(c.actions))
+	for name := range c.actions {
+		names = append(names, name)
+	}
+	clear(c.actions)
+	clear(c.recentlyUnregistered)
+	return names
+}
+
+func (c *Client) pruneRecentlyUnregisteredLocked(now time.Time) {
+	for name, ts := range c.recentlyUnregistered {
+		if now.Sub(ts) >= recentlyUnregisteredTTL {
+			delete(c.recentlyUnregistered, name)
+		}
+	}
 }
 
 // ForceActions prompts Neuro to execute one of the listed actions
