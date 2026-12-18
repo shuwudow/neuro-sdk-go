@@ -43,9 +43,7 @@ func (c *Client) readLoop() {
 
 		msg, err := messages.Decode(data)
 		if err != nil {
-			if c.handlers.OnError != nil {
-				c.handlers.OnError(err)
-			}
+			c.reportError(err)
 			continue
 		}
 		if msg == nil {
@@ -57,6 +55,12 @@ func (c *Client) readLoop() {
 	}
 }
 
+func (c *Client) reportError(err error) {
+	if err != nil && c.handlers.OnError != nil {
+		c.handlers.OnError(err)
+	}
+}
+
 func (c *Client) handleMessage(msg messages.IncomingMessage) {
 	switch m := msg.(type) {
 	case messages.StartupAck:
@@ -64,9 +68,9 @@ func (c *Client) handleMessage(msg messages.IncomingMessage) {
 	case messages.SpeechFinished:
 		c.handleSpeechFinished(m)
 	case messages.ReregisterAll:
-		// Wired up in Step 3 once the action registry exists.
+		c.reportError(c.reregisterAll(c.loopCtx))
 	case messages.Action:
-		// Wired up in Step 3 once action handling exists.
+		c.handleAction(m)
 	}
 }
 

@@ -49,6 +49,10 @@ type Client struct {
 	character atomic.Pointer[Character]
 	handlers  Handlers
 
+	actionsMu            sync.RWMutex
+	actions              map[string]Action
+	recentlyUnregistered map[string]time.Time
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -70,12 +74,14 @@ func Dial(ctx context.Context, config Config) (*Client, error) {
 	loopCtx, cancel := context.WithCancel(context.Background())
 
 	client := &Client{
-		conn:     conn,
-		game:     config.Game,
-		loopCtx:  loopCtx,
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		handlers: config.Handlers,
+		conn:                 conn,
+		game:                 config.Game,
+		loopCtx:              loopCtx,
+		cancel:               cancel,
+		done:                 make(chan struct{}),
+		handlers:             config.Handlers,
+		actions:              make(map[string]Action),
+		recentlyUnregistered: make(map[string]time.Time),
 	}
 
 	if err := client.sendStartup(ctx); err != nil {
@@ -94,10 +100,13 @@ func (c *Client) Done() <-chan struct{} {
 	return c.done
 }
 
-// Close closes the underlying WebSocket connection and waits for the read loop to exit.
-// It is safe to call multiple times.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
+		if names := c.clearRegisteredActions(); len(names) > 0 {
+			unregCtx, unregCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = c.sendMessage(unregCtx, messages.ActionsUnregister{ActionNames: names})
+			unregCancel()
+		}
 		c.closeErr = c.conn.Close("client closed")
 		c.cancel()
 		<-c.done
