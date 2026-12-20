@@ -15,8 +15,9 @@ type SpeechFinished struct {
 }
 
 // Handlers groups optional callbacks for incoming events from the Neuro API.
-// All fields are optional. Callbacks run on the client's read goroutine in message order;
-// avoid blocking indefinitely or calling Client.Close synchronously inside a callback.
+// Character and speech callbacks run on the read goroutine. OnError can run
+// on either the read goroutine or the action worker, including concurrently.
+// Keep callbacks short and don't call Client.Close synchronously from them.
 type Handlers struct {
 	OnCharacterChanged func(Character)
 	OnSpeechFinished   func(SpeechFinished)
@@ -33,6 +34,8 @@ func (c *Client) Character() (Character, bool) {
 
 func (c *Client) readLoop() {
 	defer close(c.done)
+	defer func() { <-c.workerDone }()
+	defer close(c.actionCh)
 	defer c.cancel()
 
 	for {
@@ -43,9 +46,7 @@ func (c *Client) readLoop() {
 
 		msg, err := messages.Decode(data)
 		if err != nil {
-			if c.handlers.OnError != nil {
-				c.handlers.OnError(err)
-			}
+			c.reportError(err)
 			continue
 		}
 		if msg == nil {
@@ -57,6 +58,12 @@ func (c *Client) readLoop() {
 	}
 }
 
+func (c *Client) reportError(err error) {
+	if err != nil && c.handlers.OnError != nil {
+		c.handlers.OnError(err)
+	}
+}
+
 func (c *Client) handleMessage(msg messages.IncomingMessage) {
 	switch m := msg.(type) {
 	case messages.StartupAck:
@@ -64,9 +71,12 @@ func (c *Client) handleMessage(msg messages.IncomingMessage) {
 	case messages.SpeechFinished:
 		c.handleSpeechFinished(m)
 	case messages.ReregisterAll:
-		// Wired up in Step 3 once the action registry exists.
+		c.reportError(c.reregisterAll(c.loopCtx))
 	case messages.Action:
-		// Wired up in Step 3 once action handling exists.
+		select {
+		case c.actionCh <- m:
+		case <-c.loopCtx.Done():
+		}
 	}
 }
 
