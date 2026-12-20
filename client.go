@@ -42,9 +42,11 @@ type Client struct {
 	conn *websocket.Connection
 	game string
 
-	loopCtx context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
+	loopCtx    context.Context
+	cancel     context.CancelFunc
+	done       chan struct{}
+	actionCh   chan messages.Action
+	workerDone chan struct{}
 
 	character atomic.Pointer[Character]
 	handlers  Handlers
@@ -79,6 +81,8 @@ func Dial(ctx context.Context, config Config) (*Client, error) {
 		loopCtx:              loopCtx,
 		cancel:               cancel,
 		done:                 make(chan struct{}),
+		actionCh:             make(chan messages.Action, 16),
+		workerDone:           make(chan struct{}),
 		handlers:             config.Handlers,
 		actions:              make(map[string]Action),
 		recentlyUnregistered: make(map[string]time.Time),
@@ -90,6 +94,7 @@ func Dial(ctx context.Context, config Config) (*Client, error) {
 		return nil, err
 	}
 
+	go client.actionLoop()
 	go client.readLoop()
 
 	return client, nil

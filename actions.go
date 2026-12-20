@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/shuwudow/neuro-sdk-go/internal/messages"
+	"github.com/shuwudow/neuro-sdk-go/internal/schema"
 )
 
 const (
@@ -53,10 +54,37 @@ type Action struct {
 	Description string
 	Schema      map[string]any
 
-	// Handle validates data and returns the result sent to Neuro via action/result.
-	// data is always a valid JSON value; it is "{}" when Neuro sends no parameters.
-	// On success, the returned func (may be nil) runs after the result has been sent.
+	// Handle validates data and returns the Result sent to Neuro.
+	// If successful, the returned func (may be nil) runs after the result is sent.
 	Handle func(ctx context.Context, data json.RawMessage) (Result, func())
+}
+
+// NewAction builds an action from a typed handler. T must be a struct.
+// Fields are required unless tagged with json:",omitempty" or json:",omitzero".
+// Use neuro:"min=1,max=10" on numbers or neuro:"enum=sword|shield" on strings.
+// Invalid parameters fail the action before handle runs. Treat the generated
+// Schema as read-only so it stays in sync with the local validator.
+func NewAction[T any](name, description string, handle func(context.Context, T) (Result, func())) (Action, error) {
+	if handle == nil {
+		return Action{}, fmt.Errorf("neuro: new action %q: handle must not be nil", name)
+	}
+	s, err := schema.For[T]()
+	if err != nil {
+		return Action{}, fmt.Errorf("neuro: new action %q: %w", name, err)
+	}
+
+	return Action{
+		Name:        name,
+		Description: description,
+		Schema:      s.Definition,
+		Handle: func(ctx context.Context, data json.RawMessage) (Result, func()) {
+			params, err := s.Decode(data)
+			if err != nil {
+				return Failure(fmt.Sprintf("Action failed. Invalid parameters: %v", err)), nil
+			}
+			return handle(ctx, params)
+		},
+	}, nil
 }
 
 type ForcePriority string
@@ -216,6 +244,16 @@ func (c *Client) ForceActions(ctx context.Context, opts ForceOptions) error {
 	return nil
 }
 
+func (c *Client) actionLoop() {
+	defer close(c.workerDone)
+	for msg := range c.actionCh {
+		if c.loopCtx.Err() != nil {
+			return
+		}
+		c.handleAction(msg)
+	}
+}
+
 func (c *Client) handleAction(msg messages.Action) {
 	if msg.ID == "" {
 		c.reportError(errors.New("neuro: incoming action missing 'id'"))
@@ -239,21 +277,21 @@ func (c *Client) handleAction(msg messages.Action) {
 		return
 	}
 
-	resultSent := false
+	validated := false
 	defer func() {
 		r := recover()
 		if r == nil {
 			return
 		}
-		if !resultSent {
+		if !validated {
 			_ = c.sendActionResult(c.loopCtx, msg.ID, Failure(fmt.Sprintf("Action failed. Caught panic: %v", r)))
 			return
 		}
-		c.reportError(fmt.Errorf("neuro: action %q panicked after its result was sent: %v", action.Name, r))
+		c.reportError(fmt.Errorf("neuro: action %q panicked after result was validated: %v", action.Name, r))
 	}()
 
 	res, execute := action.Handle(c.loopCtx, data)
-	resultSent = true
+	validated = true
 	if err := c.sendActionResult(c.loopCtx, msg.ID, res); err != nil {
 		return
 	}
