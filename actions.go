@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -56,6 +57,7 @@ type Action struct {
 
 	// Handle validates data and returns the Result sent to Neuro.
 	// If successful, the returned func (may be nil) runs after the result is sent.
+	// Don't call Client.Close() inside the Handle.
 	Handle func(ctx context.Context, data json.RawMessage) (Result, func())
 }
 
@@ -120,6 +122,9 @@ func (c *Client) RegisterActions(ctx context.Context, actions []Action) error {
 
 	wireActions := make([]messages.ActionDef, len(actions))
 	for i, a := range actions {
+		if strings.TrimSpace(a.Name) == "" {
+			return fmt.Errorf("neuro: register actions: action at index %d has an empty name", i)
+		}
 		if a.Handle == nil {
 			return fmt.Errorf("neuro: register actions: action %q has no Handle func", a.Name)
 		}
@@ -148,14 +153,15 @@ func (c *Client) UnregisterActions(ctx context.Context, actionNames []string) er
 		return nil
 	}
 
-	now := time.Now()
 	c.actionsMu.Lock()
+	now := time.Now()
 	for _, name := range actionNames {
 		if _, exists := c.actions[name]; exists {
 			delete(c.actions, name)
 			c.recentlyUnregistered[name] = now
 		}
 	}
+	c.cleanupUnregistered(now)
 	c.actionsMu.Unlock()
 
 	msg := messages.ActionsUnregister{
@@ -312,6 +318,17 @@ func (c *Client) sendActionResult(ctx context.Context, id string, res Result) er
 		return err
 	}
 	return nil
+}
+
+// Must have mutex locked
+func (c *Client) cleanupUnregistered(now time.Time) {
+	if now.Sub(c.lastActionCleanup) < time.Minute {
+		return
+	}
+	maps.DeleteFunc(c.recentlyUnregistered, func(_ string, at time.Time) bool {
+		return now.Sub(at) >= recentlyUnregisteredWindow
+	})
+	c.lastActionCleanup = now
 }
 
 func parseActionData(raw json.RawMessage) (json.RawMessage, error) {

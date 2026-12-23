@@ -54,6 +54,7 @@ type Client struct {
 	actionsMu            sync.RWMutex
 	actions              map[string]Action
 	recentlyUnregistered map[string]time.Time
+	lastActionCleanup    time.Time
 
 	closeOnce sync.Once
 	closeErr  error
