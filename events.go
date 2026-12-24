@@ -39,9 +39,15 @@ func (c *Client) readLoop() {
 	defer c.cancel()
 
 	for {
-		data, err := c.conn.Read(c.loopCtx)
+		data, err := c.conn.Load().Read(c.loopCtx)
 		if err != nil {
-			return
+			c.reportError(err)
+			if c.reconnect() != nil {
+				return
+			}
+			c.reportError(c.reregisterAll(c.loopCtx))
+			c.reportError(c.reforce(c.loopCtx))
+			continue
 		}
 
 		msg, err := messages.Decode(data)

@@ -118,6 +118,13 @@ func (c *Client) OpenActionWindow(ctx context.Context, opts WindowOptions) (*Act
 	if strings.TrimSpace(force.Query) != "" && !opts.ManualForceOnly {
 		if opts.ForceAfter == 0 {
 			if err := w.Force(); err != nil {
+				w.mu.Lock()
+				answered := w.successEnded
+				w.mu.Unlock()
+
+				if answered {
+					return w, nil
+				}
 				_ = w.End()
 				return nil, err
 			}
@@ -142,6 +149,8 @@ func (w *ActionWindow) Done() <-chan struct{} {
 }
 
 // Force sends an actions/force for this window. It may be called once.
+// After a reconnect it is sent again, even if Force returned an error,
+// as long as this window is still open and was the last one forced.
 func (w *ActionWindow) Force() error {
 	w.mu.Lock()
 	if w.ended {
@@ -161,18 +170,18 @@ func (w *ActionWindow) Force() error {
 		w.timer.Stop()
 		w.timer = nil
 	}
-	force := w.force
+	w.client.forcedWindow.Store(w)
 	w.mu.Unlock()
 
-	if err := w.client.ForceActions(w.client.loopCtx, force); err != nil {
-		w.mu.Lock()
-		if !w.ended {
-			w.forced = false
-		}
-		w.mu.Unlock()
-		return err
+	return w.client.ForceActions(w.client.loopCtx, w.force)
+}
+
+func (c *Client) reforce(ctx context.Context) error {
+	w := c.forcedWindow.Load()
+	if w == nil {
+		return nil
 	}
-	return nil
+	return c.ForceActions(ctx, w.force)
 }
 
 // End unregisters the window's actions and closes Done. Safe to call more than once.
@@ -213,6 +222,7 @@ func (w *ActionWindow) claim(fromSuccess bool) (bool, error) {
 		stopClose()
 	}
 
+	w.client.forcedWindow.CompareAndSwap(w, nil)
 	var err error
 	if w.client.loopCtx.Err() == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), windowCleanupTimeout)

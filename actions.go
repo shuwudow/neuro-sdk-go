@@ -56,7 +56,8 @@ type Action struct {
 	Schema      map[string]any
 
 	// Handle validates data and returns the Result sent to Neuro.
-	// If successful, the returned func (may be nil) runs after the result is sent.
+	// If successful, the returned func (may be nil) runs after the result is sent,
+	// even if it fails sending.
 	// Don't call Client.Close() inside the Handle.
 	Handle func(ctx context.Context, data json.RawMessage) (Result, func())
 }
@@ -298,9 +299,8 @@ func (c *Client) handleAction(msg messages.Action) {
 
 	res, execute := action.Handle(c.loopCtx, data)
 	validated = true
-	if err := c.sendActionResult(c.loopCtx, msg.ID, res); err != nil {
-		return
-	}
+	_ = c.sendActionResult(c.loopCtx, msg.ID, res)
+
 	if res.Success && execute != nil {
 		execute()
 	}

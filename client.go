@@ -27,6 +27,12 @@ const (
 	ReplyAlways SpeechReply = "always"
 )
 
+const (
+	connectTimeout    = 10 * time.Second
+	reconnectMinDelay = time.Second
+	reconnectMaxDelay = 10 * time.Second
+)
+
 // SpeechStartedOptions describes an in-game spoken dialogue line.
 type SpeechStartedOptions struct {
 	// If ID field's empty, a unique ID is generated automatically.
@@ -39,7 +45,7 @@ type SpeechStartedOptions struct {
 }
 
 type Client struct {
-	conn *websocket.Connection
+	conn atomic.Pointer[websocket.Connection]
 	game string
 
 	loopCtx    context.Context
@@ -51,6 +57,7 @@ type Client struct {
 	character atomic.Pointer[Character]
 	handlers  Handlers
 
+	forcedWindow         atomic.Pointer[ActionWindow]
 	actionsMu            sync.RWMutex
 	actions              map[string]Action
 	recentlyUnregistered map[string]time.Time
@@ -61,6 +68,7 @@ type Client struct {
 }
 
 // Dial connects to the Neuro API and sends the required startup message.
+// If the connection is lost later, the client reconnects until Close is called.
 func Dial(ctx context.Context, config Config) (*Client, error) {
 	if ctx == nil {
 		return nil, errors.New("neuro: context must not be nil")
@@ -69,15 +77,9 @@ func Dial(ctx context.Context, config Config) (*Client, error) {
 		return nil, errors.New("neuro: game name must not be empty")
 	}
 
-	conn, err := websocket.Start(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("neuro: dial: %w", err)
-	}
-
 	loopCtx, cancel := context.WithCancel(context.Background())
 
 	client := &Client{
-		conn:                 conn,
 		game:                 config.Game,
 		loopCtx:              loopCtx,
 		cancel:               cancel,
@@ -89,9 +91,8 @@ func Dial(ctx context.Context, config Config) (*Client, error) {
 		recentlyUnregistered: make(map[string]time.Time),
 	}
 
-	if err := client.sendStartup(ctx); err != nil {
+	if err := client.connect(ctx); err != nil {
 		cancel()
-		_ = client.conn.Close("failed to send startup message")
 		return nil, err
 	}
 
@@ -101,7 +102,7 @@ func Dial(ctx context.Context, config Config) (*Client, error) {
 	return client, nil
 }
 
-// Done returns a channel that is closed when the client's background read loop exits.
+// Done returns a channel that is closed once the client has shut down after Close.
 func (c *Client) Done() <-chan struct{} {
 	return c.done
 }
@@ -113,7 +114,7 @@ func (c *Client) Close() error {
 			_ = c.sendMessage(unregCtx, messages.ActionsUnregister{ActionNames: names})
 			unregCancel()
 		}
-		c.closeErr = c.conn.Close("client closed")
+		c.closeErr = c.conn.Load().Close("client closed")
 		c.cancel()
 		<-c.done
 	})
@@ -176,11 +177,45 @@ func (c *Client) sendStartup(ctx context.Context) error {
 	return c.sendMessage(ctx, messages.Startup{})
 }
 
+func (c *Client) connect(ctx context.Context) error {
+	conn, err := websocket.Start(ctx)
+	if err != nil {
+		return fmt.Errorf("neuro: dial: %w", err)
+	}
+
+	c.conn.Store(conn)
+
+	if err := c.sendStartup(ctx); err != nil {
+		_ = conn.Close("failed to send startup message")
+		return err
+	}
+
+	return nil
+}
+
+func (c *Client) reconnect() error {
+	for delay := reconnectMinDelay; ; delay = min(2*delay, reconnectMaxDelay) {
+		select {
+		case <-time.After(delay):
+		case <-c.loopCtx.Done():
+			return c.loopCtx.Err()
+		}
+
+		ctx, cancel := context.WithTimeout(c.loopCtx, connectTimeout)
+		err := c.connect(ctx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		c.reportError(err)
+	}
+}
+
 func (c *Client) sendMessage(ctx context.Context, message messages.OutgoingMessage) error {
 	encMsg, err := messages.Encode(c.game, message)
 	if err != nil {
 		return fmt.Errorf("neuro: encode message: %w", err)
 	}
 
-	return c.conn.Write(ctx, encMsg)
+	return c.conn.Load().Write(ctx, encMsg)
 }
